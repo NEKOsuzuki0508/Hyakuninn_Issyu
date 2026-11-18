@@ -42,14 +42,15 @@ function make_random(max, min) {
 }
 
 function makeRandomList(min, max) {
-    const result = [];
+    const result = Array.from(
+        { length: max - min + 1 },
+        (_, index) => min + index
+    );
 
-    while (result.length < max - min + 1) {
-        const number = make_random(max, min);
-
-        if (!result.includes(number)) {
-            result.push(number);
-        }
+    // Fisher–Yates shuffle: each arrangement has the same probability.
+    for (let index = result.length - 1; index > 0; index--) {
+        const swapIndex = Math.floor(Math.random() * (index + 1));
+        [result[index], result[swapIndex]] = [result[swapIndex], result[index]];
     }
 
     return result;
@@ -142,11 +143,17 @@ function updateSpeedDisplay() {
     }
 }
 
+function boundedNumber(value, fallback, min, max) {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+}
+
 function updateModeButtons() {
     document.querySelectorAll(".mode-btn").forEach(button => {
         const mode = Number(button.dataset.mode);
 
         button.classList.toggle("active", mode === what_do);
+        button.setAttribute("aria-pressed", String(mode === what_do));
     });
 }
 
@@ -502,6 +509,9 @@ async function loadFromCloud() {
         return;
     }
 
+    const button = document.getElementById("loadButton");
+    if (button.disabled) return;
+    button.disabled = true;
     updateStatus("クラウドから読み込み中...");
 
     try {
@@ -524,23 +534,13 @@ async function loadFromCloud() {
 
         validateSaveData(data);
 
-        // Workerの短縮キーから、アプリ内部の変数名へ復元する
-        what_do = data.w;
-
-        random = [...data.r];
-        Blue_random = [...data.b];
-        Pink_random = [...data.p];
-        Yellow_random = [...data.y];
-        Green_random = [...data.g];
-        Orange_random = [...data.o];
-
         // 入力された残り枚数があれば、保存位置より優先する
         const remainingInput = document.getElementById("loadRemainingInput").value.trim();
-        const targetLength = getTargetList().length;
+        const targetLength = data.w === 0 ? data.r.length : 20;
+        let restoredIndex = data.position;
 
         if (remainingInput === "") {
             // 空欄なら保存時の再生位置をそのまま復元
-            currentIndex = data.position;
         } else {
             const requestedRemaining = Number(remainingInput);
 
@@ -555,18 +555,30 @@ async function loadFromCloud() {
             }
 
             // 例：全100首で残り30首なら、先頭から70首進んだ位置
-            currentIndex = targetLength - requestedRemaining;
+            restoredIndex = targetLength - requestedRemaining;
         }
+
+        // 入力の検証がすべて通ってから状態を更新する
+        what_do = data.w;
+        random = [...data.r];
+        Blue_random = [...data.b];
+        Pink_random = [...data.p];
+        Yellow_random = [...data.y];
+        Green_random = [...data.g];
+        Orange_random = [...data.o];
+        currentIndex = restoredIndex;
 
         if (data.settings) {
             document.getElementById("playJokaCheckbox").checked =
-                data.settings.playJoka ?? true;
+                typeof data.settings.playJoka === "boolean"
+                    ? data.settings.playJoka
+                    : true;
 
             document.getElementById("intervalNext").value =
-                data.settings.intervalNext ?? 4.0;
+                boundedNumber(data.settings.intervalNext, 4.0, 1.0, 10.0);
 
             document.getElementById("playbackSpeed").value =
-                data.settings.playbackSpeed ?? 1.0;
+                boundedNumber(data.settings.playbackSpeed, 1.0, 1.0, 2.0);
         }
 
         updateIntervalDisplay();
@@ -586,6 +598,8 @@ async function loadFromCloud() {
         updateStatus("読み込みに失敗しました。");
 
         alert(error.message || "読み込みに失敗しました。");
+    } finally {
+        button.disabled = false;
     }
 }
 
@@ -634,11 +648,7 @@ async function main() {
         }
 
         // 各歌の読み上げ
-        for (
-            ;
-            currentIndex < currentPlaylist.length;
-            currentIndex++
-        ) {
+        while (currentIndex < currentPlaylist.length) {
             if (!isPlaying) break;
 
             await waitUntilResumed();
@@ -669,6 +679,11 @@ async function main() {
             updateStatus("次の歌への間合い");
 
             await sleep(intervalNext);
+
+            // 停止された場合は、stopMain() が戻した再生位置を維持する
+            if (!isPlaying) break;
+
+            currentIndex++;
         }
 
         if (isPlaying) {
@@ -768,6 +783,27 @@ document.getElementById("pauseButton")
 
 document.getElementById("stopButton")
     .addEventListener("click", stopMain);
+
+// 再生中はキーボードからも一時停止・停止できる
+document.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+        if (isPlaying) {
+            event.preventDefault();
+            stopMain();
+        }
+        return;
+    }
+
+    const isTyping = event.target instanceof HTMLElement && (
+        event.target.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(event.target.tagName)
+    );
+
+    if (event.code === "Space" && isPlaying && !isTyping) {
+        event.preventDefault();
+        pauseMain();
+    }
+});
 
 
 // モード選択
