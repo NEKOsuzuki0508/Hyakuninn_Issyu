@@ -1,0 +1,8 @@
+name = "hyakunin-isshu-save"
+main = "worker.js"
+compatibility_date = "2026-11-10"
+
+[[kv_namespaces]]
+binding = "SAVES"
+id = "afc7505321f441018f017d503e58595e"
+
