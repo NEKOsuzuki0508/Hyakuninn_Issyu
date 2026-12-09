@@ -59,3 +59,17 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
 
+      - name: Verify deployed CORS preflight
+        shell: bash
+        run: |
+          response=$(curl --silent --show-error --include --request OPTIONS \
+            "https://hyakunin-isshu-save.tcg-nekosuzuki.workers.dev/api/save" \
+            --header "Origin: https://nekosuzuki0508.github.io" \
+            --header "Access-Control-Request-Method: POST" \
+            --header "Access-Control-Request-Headers: content-type")
+          printf '%s\n' "$response"
+          grep -qiE '^HTTP/[^ ]+ 204' <<< "$response"
+          grep -qi '^access-control-allow-origin: \*' <<< "$response"
+          grep -qi '^access-control-allow-methods: .*POST' <<< "$response"
+          grep -qi '^access-control-allow-headers: .*content-type' <<< "$response"
+
