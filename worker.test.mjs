@@ -81,3 +81,14 @@ test("load and error responses also include CORS", async () => {
   assertCors(missingResponse);
 });
 
+test("misconfigured KV errors still include CORS", async () => {
+  const response = await worker.fetch(new Request("https://worker.test/api/save", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify(createData())
+  }), {});
+
+  assert.equal(response.status, 500);
+  assertCors(response);
+});
+
