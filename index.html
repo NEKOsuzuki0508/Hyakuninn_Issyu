@@ -381,6 +381,8 @@ font-size: 15px;
 
     </main>
 
-    <script src="script.js" defer></script>
+    <!-- デプロイのたびに ?v= の数字を上げること。古い script.js がキャッシュから
+         読まれて新しい index.html と組み合わさる事故 (全体無反応) を防ぐ -->
+    <script src="script.js?v=7" defer></script>
 </body>
 </html>

@@ -4,13 +4,17 @@
 const AUTO_SAVE_KEY = "hyakunin-isshu-save-v1";
 
 // ===== DOMキャッシュ（取得は冒頭で1回だけ） =====
-const el = {};
-for (const id of [
+const REQUIRED_IDS = [
     "remainingCount", "statusText", "intervalNext", "intervalNextVal",
     "playbackSpeed", "playbackSpeedVal", "startButton", "pauseButton",
     "stopButton", "copyCodeButton", "copyUrlButton", "resetButton", "loadButton",
     "loadCodeInput", "loadRemainingInput", "playJokaCheckbox"
-]) el[id] = document.getElementById(id);
+];
+const el = {};
+for (const id of REQUIRED_IDS) el[id] = document.getElementById(id);
+// キャッシュ不整合 (新しい index.html + 古い script.js、その逆) では要素が欠ける。
+// 例外で全体が無反応になる前に検出し、起動末尾で再読み込みを促す表示に切り替える。
+const missingIds = REQUIRED_IDS.filter(id => !el[id]);
 const modeButtons = document.querySelectorAll(".mode-btn");
 
 // ===== データ =====
@@ -21,6 +25,11 @@ let currentPlaylist = [];
 let currentIndex = 0;
 let isPlaying = false, isPaused = false;
 let currentAudio = null, audioResolve = null;
+// 競合対策の世代トークン: playGeneration は再生試行ごと、intentGeneration は
+// 一時停止/再開の操作 (外部割り込み含む) ごとに進む。遅れて届いた play() の
+// 拒否が、ユーザーの最後の意図を上書きしないよう突き合わせに使う。
+let playGeneration = 0, intentGeneration = 0;
+let currentTrackStarted = false; // 現在のトラックの play() が解決済みか
 // 再生用Audioは1要素を使い回す。iPadOS Safari はタップの文脈外での play() を
 // 拒否しやすく、歌ごとに new Audio() すると2首目以降が NotAllowedError で
 // 止まる。開始タップで再生成功した同一要素なら、src差し替え後の再生も通る。
@@ -115,8 +124,17 @@ function notifyWake() {
     const waiters = [...wakeWaiters]; wakeWaiters.clear();
     for (const r of waiters) r();
 }
+// 一時停止状態への同期を1箇所に集約 (手動・外部割り込み・再開失敗で共通)
+function syncPausedUi(status) {
+    isPaused = true;
+    discardPreload();
+    updateStatus(status);
+    updateControlButtons();
+    autoSave();
+}
 function pauseMain() {
     if (!isPlaying) return;
+    intentGeneration++;
     if (!isPaused) {
         isPaused = true;
         discardPreload();
@@ -125,11 +143,21 @@ function pauseMain() {
         updateStatus("一時停止中");
     } else {
         isPaused = false;
-        if (currentAudio) {
-            currentAudio.play().catch(error => {
-                console.error("音声再開エラー:", error);
-                stopMain();
-            });
+        // 再生開始待ち中 (play() 未解決) のトラックは playAudioPromise 側の
+        // 再試行が notifyResumed を受けて開始するので、ここでは再生し直さない
+        if (currentAudio && currentTrackStarted) {
+            const gen = intentGeneration;
+            currentAudio.play().then(
+                () => { currentTrackStarted = true; },
+                error => {
+                    // 再開直後に再度一時停止された場合の AbortError 等、
+                    // ユーザーの最後の意図より古い拒否は無視する (位置も消さない)
+                    if (!isPlaying || gen !== intentGeneration) return;
+                    console.error("音声再開エラー:", error);
+                    syncPausedUi(error && error.name === "AbortError"
+                        ? "割り込みで一時停止中"
+                        : "再生を再開できませんでした。一時停止中");
+                });
         }
         notifyResumed();
         updateStatus("再生中");
@@ -137,6 +165,18 @@ function pauseMain() {
     autoSave();
     updateControlButtons();
 }
+// 外部割り込み (着信・他アプリ再生・出力先変更等) でOSが再生を止めた場合、
+// 表示を一時停止状態に同期し、再開ボタン1回で続きから再開できるようにする。
+// 自動再開はしない (割り込み理由が不明なため)。
+// 自分の一時停止/停止操作では isPaused / isPlaying が先に変わっているので無視される。
+// playerAudio.paused の確認は、再開直後に遅れて届いた pause イベントの誤検知防止。
+playerAudio.onpause = () => {
+    if (isPlaying && !isPaused && currentAudio === playerAudio &&
+        playerAudio.paused && !playerAudio.ended) {
+        intentGeneration++;
+        syncPausedUi("割り込みで一時停止中");
+    }
+};
 
 // ===== 待機処理（一時停止中は時間を進めない） =====
 // ms待つが、一時停止/停止で目覚めて経過時間だけを返す
@@ -162,9 +202,11 @@ function playAudioPromise(audioUrl) {
     return new Promise((resolve, reject) => {
         if (!isPlaying) { resolve(); return; }
         const audio = playerAudio; // 同一要素の src 差し替えで次の歌へ
+        const gen = ++playGeneration;
         audio.src = audioUrl;
         currentAudio = audio;
         audio.playbackRate = playbackSpeed;
+        currentTrackStarted = false;
         let completed = false;
         // クリーンアップを1箇所に集約
         const finish = error => {
@@ -177,7 +219,32 @@ function playAudioPromise(audioUrl) {
         audioResolve = finish;
         audio.onended = () => finish();
         audio.onerror = () => finish(new Error(`音声ファイルを読み込めません: ${audioUrl}`));
-        audio.play().catch(finish);
+        const attempt = () => {
+            if (completed) return;
+            if (!isPlaying || gen !== playGeneration) { finish(); return; }
+            // 一時停止中は再開を待ってから同じトラックを再生し直す
+            if (isPaused) { waitUntilResumed().then(attempt); return; }
+            const intentAtPlay = intentGeneration;
+            audio.play().then(
+                () => { currentTrackStarted = true; },
+                error => {
+                    if (completed) return;
+                    // 再生開始待ち中の一時停止では play() が AbortError で拒否される。
+                    // これは正常な中断なので、エラー扱いにせず再開後に再試行する。
+                    if (error && error.name === "AbortError") {
+                        if (!isPlaying || gen !== playGeneration) { finish(); return; }
+                        if (intentAtPlay === intentGeneration && !isPaused) {
+                            // ユーザー操作でない中断 = 外部割り込みとして一時停止に同期
+                            intentGeneration++;
+                            syncPausedUi("割り込みで一時停止中");
+                        }
+                        attempt(); // 一時停止中なら冒頭で再開待ち、再開済みなら即再試行
+                        return;
+                    }
+                    finish(error);
+                });
+        };
+        attempt();
     });
 }
 function getAudioPath(number) {
@@ -516,14 +583,27 @@ async function main() {
     updateControlButtons();
     updateCounterDisplay();
     autoSave();
+    let skippedCount = 0;
     try {
         if (currentIndex === 0 && el.playJokaCheckbox.checked) {
             updateStatus("序歌を再生中");
-            await playAudioPromise("assets/naniwadu.mp3");
+            let jokaError = null;
+            try {
+                await playAudioPromise("assets/naniwadu.mp3");
+            } catch (error) {
+                // 再生許可の拒否はスキップで誤魔化さず、従来通り停止して知らせる
+                if (error && error.name === "NotAllowedError") throw error;
+                jokaError = error;
+            }
             if (!isPlaying) return;
             await waitUntilResumed();
             if (!isPlaying) return;
-            updateStatus("次の歌への間合い");
+            if (jokaError) {
+                console.error(jokaError);
+                updateStatus("序歌を読み込めなかったため、本編へ進みます");
+            } else {
+                updateStatus("次の歌への間合い");
+            }
             startPreload(currentIndex);
             await sleep(getIntervalMs());
         }
@@ -537,11 +617,23 @@ async function main() {
             const trackId = currentPlaylist[currentIndex];
             updateCounterDisplay();
             updateStatus(`読み上げ中 (${currentIndex + 1}/${currentPlaylist.length})`);
-            await playAudioPromise(getAudioPath(trackId));
+            let trackError = null;
+            try {
+                await playAudioPromise(getAudioPath(trackId));
+            } catch (error) {
+                if (error && error.name === "NotAllowedError") throw error;
+                trackError = error; // 1首の読み込み失敗で全体を止めずスキップする
+            }
             if (!isPlaying) break;
             await waitUntilResumed();
             if (!isPlaying) break;
-            updateStatus("次の歌への間合い");
+            if (trackError) {
+                console.error(trackError);
+                skippedCount++;
+                updateStatus(`音声を読み込めなかったためスキップしました (${currentIndex + 1}/${currentPlaylist.length})`);
+            } else {
+                updateStatus("次の歌への間合い");
+            }
             startPreload(currentIndex + 1);
             await sleep(getIntervalMs());
             if (!isPlaying) break;
@@ -552,7 +644,9 @@ async function main() {
             currentIndex = currentPlaylist.length;
             updateCounterDisplay();
             autoSave();
-            updateStatus("すべての読み上げが完了しました。");
+            updateStatus(skippedCount > 0
+                ? `すべての読み上げが完了しました。（${skippedCount}首をスキップしました）`
+                : "すべての読み上げが完了しました。");
         }
     } catch (error) {
         console.error(error);
@@ -581,9 +675,12 @@ function finishMain() {
     updateCounterDisplay();
 }
 
+// 停止は再生を止めるだけ。位置と自動保存は保持し、開始ボタンで続きから再開できる。
+// 最初からやり直す場合は「最初から」ボタン (確認付きリセット) を使う。
 function stopMain() {
     isPlaying = false;
     isPaused = false;
+    playGeneration++;
     discardPreload();
     if (currentAudio) {
         currentAudio.pause();
@@ -593,51 +690,64 @@ function stopMain() {
     if (audioResolve) audioResolve();
     notifyResumed();
     notifyWake();
-    currentIndex = 0;
     updateCounterDisplay();
     autoSave();
     updateStatus("停止中");
     updateControlButtons();
 }
 
-// ===== イベントリスナー =====
-el.intervalNext.addEventListener("input", () => { updateIntervalDisplay(); autoSave(); });
-el.playbackSpeed.addEventListener("input", () => { updateSpeedDisplay(); autoSave(); });
-el.playJokaCheckbox.addEventListener("change", autoSave);
-el.copyCodeButton.addEventListener("click", copySaveCode);
-el.copyUrlButton.addEventListener("click", copySaveUrl);
-el.resetButton.addEventListener("click", resetAll);
-el.loadButton.addEventListener("click", loadFromCode);
-el.startButton.addEventListener("click", main);
-el.pauseButton.addEventListener("click", pauseMain);
-el.stopButton.addEventListener("click", stopMain);
+// ===== イベントリスナーと起動 =====
+function init() {
+    el.intervalNext.addEventListener("input", () => { updateIntervalDisplay(); autoSave(); });
+    el.playbackSpeed.addEventListener("input", () => { updateSpeedDisplay(); autoSave(); });
+    el.playJokaCheckbox.addEventListener("change", autoSave);
+    el.copyCodeButton.addEventListener("click", copySaveCode);
+    el.copyUrlButton.addEventListener("click", copySaveUrl);
+    el.resetButton.addEventListener("click", resetAll);
+    el.loadButton.addEventListener("click", loadFromCode);
+    el.startButton.addEventListener("click", main);
+    el.pauseButton.addEventListener("click", pauseMain);
+    el.stopButton.addEventListener("click", stopMain);
 
-document.addEventListener("keydown", event => {
-    if (event.key === "Escape") {
-        if (isPlaying) { event.preventDefault(); stopMain(); }
-        return;
-    }
-    const isTyping = event.target instanceof HTMLElement && (
-        event.target.isContentEditable ||
-        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(event.target.tagName)
-    );
-    if (event.code === "Space" && isPlaying && !isTyping) {
-        event.preventDefault();
-        pauseMain();
-    }
-});
-
-modeButtons.forEach(button => {
-    button.addEventListener("click", function () {
-        if (isPlaying) return;
-        discardPreload();
-        what_do = Number(this.dataset.mode);
-        currentIndex = 0;
-        updateModeButtons();
-        updateCounterDisplay();
-        autoSave();
+    document.addEventListener("keydown", event => {
+        // 入力欄フォーカス中の Esc は停止に使わない (入力の取り消しを優先)
+        const isTypingTarget = event.target instanceof HTMLElement && (
+            event.target.isContentEditable ||
+            ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)
+        );
+        if (event.key === "Escape") {
+            if (isPlaying && !isTypingTarget) { event.preventDefault(); stopMain(); }
+            return;
+        }
+        const isTyping = isTypingTarget ||
+            (event.target instanceof HTMLElement && event.target.tagName === "BUTTON");
+        if (event.code === "Space" && isPlaying && !isTyping) {
+            event.preventDefault();
+            pauseMain();
+        }
     });
-});
 
-// ===== 起動 =====
-setup();
+    modeButtons.forEach(button => {
+        button.addEventListener("click", function () {
+            if (isPlaying) return;
+            discardPreload();
+            what_do = Number(this.dataset.mode);
+            // モード切替でも位置を失わない。新しいリストの範囲外だけクランプする
+            currentIndex = Math.min(currentIndex, getTargetList().length);
+            updateModeButtons();
+            updateCounterDisplay();
+            autoSave();
+        });
+    });
+
+    setup();
+}
+
+// キャッシュ不整合で要素が欠けている場合は、例外で無反応にせず再読み込みを促す
+if (missingIds.length > 0 || modeButtons.length === 0) {
+    console.error("必要な画面要素が見つかりません (キャッシュ不整合の可能性):", missingIds.join(", "));
+    const notice = el.statusText || el.remainingCount;
+    if (notice) notice.textContent = "ページの更新が反映されていません。再読み込みしてください。";
+} else {
+    init();
+}
