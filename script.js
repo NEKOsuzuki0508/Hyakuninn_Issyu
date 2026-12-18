@@ -1,13 +1,15 @@
-// ===== Cloudflare WorkerのURL（末尾に / を付けない） =====
-const CLOUD_API_BASE = "https://hyakunin-isshu-save.tcg-nekosuzuki.workers.dev";
+// ===== 保存方式（サーバーなし） =====
+// (1) localStorage への自動保存: 同一端末で開き直すと続きから再開できる
+// (2) 保存コード / URL: 別端末への引き継ぎ用。有効期限なし、通信なし
+const AUTO_SAVE_KEY = "hyakunin-isshu-save-v1";
 
 // ===== DOMキャッシュ（取得は冒頭で1回だけ） =====
 const el = {};
 for (const id of [
     "remainingCount", "statusText", "intervalNext", "intervalNextVal",
     "playbackSpeed", "playbackSpeedVal", "startButton", "pauseButton",
-    "stopButton", "saveButton", "copyIdButton", "loadButton",
-    "savedIdInput", "loadIdInput", "loadRemainingInput", "playJokaCheckbox"
+    "stopButton", "copyCodeButton", "copyUrlButton", "resetButton", "loadButton",
+    "loadCodeInput", "loadRemainingInput", "playJokaCheckbox"
 ]) el[id] = document.getElementById(id);
 const modeButtons = document.querySelectorAll(".mode-btn");
 
@@ -54,6 +56,7 @@ function setup() {
     F_Reset();
     updateCounterDisplay();
     updateIntervalDisplay();
+    restoreInitialState(); // 優先順位: URLのコード > 自動保存 > 新規シャッフル
 }
 function F_Reset() {
     for (const d of LIST_DEFS) d.set(makeRandomList(d.min, d.max));
@@ -131,6 +134,7 @@ function pauseMain() {
         notifyResumed();
         updateStatus("再生中");
     }
+    autoSave();
     updateControlButtons();
 }
 
@@ -200,7 +204,7 @@ function discardPreload() {
     preloadAudio = null;
 }
 
-// ===== Cloudflare保存データ =====
+// ===== 保存データ =====
 function createSaveData() {
     const data = { w: what_do, r: [...random] };
     for (const d of LIST_DEFS) data[d.key] = [...d.get()];
@@ -211,51 +215,6 @@ function createSaveData() {
         playbackSpeed
     };
     return data;
-}
-
-async function saveToCloud() {
-    const button = el.saveButton;
-    button.disabled = true;
-    updateStatus("クラウドに保存中...");
-    try {
-        const payload = createSaveData();
-        validateSaveData(payload);
-        const response = await fetch(`${CLOUD_API_BASE}/api/save`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-        });
-        const responseText = await response.text();
-        let result = {};
-        try { result = responseText ? JSON.parse(responseText) : {}; } catch { result = {}; }
-        if (!response.ok) {
-            console.error("Cloudflare Worker response:", { status: response.status, body: responseText, payload });
-            throw new Error(result.error || responseText || `保存に失敗しました (${response.status})`);
-        }
-        if (!result.id) throw new Error("保存IDが返されませんでした。");
-        el.savedIdInput.value = result.id;
-        updateStatus("保存が完了しました。");
-        alert(`保存が完了しました。\n保存ID: ${result.id}\n有効期限は7日間です。`);
-    } catch (error) {
-        console.error(error);
-        updateStatus("保存に失敗しました。");
-        alert("クラウドへの保存に失敗しました。\n通信状態とCloudflare Workerの設定を確認してください。");
-    } finally {
-        button.disabled = false;
-    }
-}
-
-async function copySaveId() {
-    const input = el.savedIdInput;
-    if (!input.value) { alert("先に保存を実行してください。"); return; }
-    try {
-        await navigator.clipboard.writeText(input.value);
-        alert("保存IDをコピーしました。");
-    } catch {
-        input.select();
-        document.execCommand("copy");
-        alert("保存IDをコピーしました。");
-    }
 }
 
 // ===== 保存データの検証（従来と等価） =====
@@ -279,22 +238,238 @@ function validateSaveData(data) {
     }
 }
 
-// ===== Cloudflareから読み込み =====
-async function loadFromCloud() {
-    if (isPlaying) { alert("再生中は読み込みできません。停止してから実行してください。"); return; }
-    const id = el.loadIdInput.value.trim();
-    if (!id) { alert("保存IDを入力してください。"); return; }
-    const button = el.loadButton;
-    if (button.disabled) return;
-    button.disabled = true;
-    updateStatus("クラウドから読み込み中...");
+function applySaveData(data, restoredIndex) {
+    what_do = data.w;
+    random = [...data.r];
+    for (const d of LIST_DEFS) d.set([...data[d.key]]);
+    currentIndex = restoredIndex;
+    if (data.settings) {
+        el.playJokaCheckbox.checked = typeof data.settings.playJoka === "boolean" ? data.settings.playJoka : true;
+        el.intervalNext.value = boundedNumber(data.settings.intervalNext, 4.0, 1.0, 10.0);
+        el.playbackSpeed.value = boundedNumber(data.settings.playbackSpeed, 1.0, 1.0, 2.0);
+    }
+    updateIntervalDisplay();
+    updateSpeedDisplay();
+    updateModeButtons();
+    updateCounterDisplay();
+}
+
+// ===== localStorage 自動保存 =====
+// 状態が変わるたびに呼ぶ。書き込み失敗（プライベートモード等）は無視し、
+// 再生を止めない（その場合は自動保存なしで従来通り動く）。
+function autoSave() {
     try {
-        const response = await fetch(`${CLOUD_API_BASE}/api/load/${encodeURIComponent(id)}`);
-        if (response.status === 404) throw new Error("保存データが見つかりません。期限切れの可能性があります。");
-        if (!response.ok) throw new Error(`読み込みに失敗しました (${response.status})`);
-        const result = await response.json();
-        const data = result.data ?? result;
-        validateSaveData(data);
+        localStorage.setItem(AUTO_SAVE_KEY, JSON.stringify(createSaveData()));
+    } catch { /* 自動保存できない環境では何もしない */ }
+}
+
+function clearHash() {
+    // 復元後に #コード を残すと、再読み込みで古い位置に戻ってしまうため消す
+    try { history.replaceState(null, "", location.pathname + location.search); } catch { /* file:// 等 */ }
+}
+
+function restoreInitialState() {
+    const hash = (location.hash || "").replace(/^#/, "");
+    let hashError = false;
+    if (hash.startsWith("H1")) {
+        try {
+            const data = decodeSaveCode(decodeURIComponent(hash));
+            applySaveData(data, data.position);
+            autoSave(); // 引き継いだ状態をこの端末の自動保存にも反映する
+            clearHash();
+            updateStatus("引き継ぎコードから復元しました");
+            return;
+        } catch {
+            hashError = true;
+            clearHash();
+        }
+    }
+    try {
+        const raw = localStorage.getItem(AUTO_SAVE_KEY);
+        if (raw) {
+            const data = JSON.parse(raw);
+            validateSaveData(data);
+            applySaveData(data, data.position);
+            updateStatus(hashError
+                ? "コードが不正のため、前回の続きを復元しました"
+                : "前回の続きを復元しました");
+            return;
+        }
+    } catch { /* 壊れた自動保存は無視して新規シャッフルで起動する */ }
+    if (hashError) updateStatus("引き継ぎコードが正しくないため、新しく開始します");
+}
+
+// ===== 保存コード（順列圧縮 + チェックサム） =====
+// 6リストはすべて順列なので階乗進数 (Lehmer code) で詰められ、
+// モード・位置・設定と合わせても全体で約850bit に収まる。
+// 形式: "H1.<base64url>.<CRC16をbase64url 3文字>" で約150文字。
+// BigInt は Safari 14 以降で利用可能。
+const CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const FACTORIALS = [1n];
+for (let i = 1; i <= 100; i++) FACTORIALS.push(FACTORIALS[i - 1] * BigInt(i));
+// 詰める順序と各項目の取りうる値の数（混合基数）
+const CODE_RADICES = [6n, 101n, 2n, 19n, 11n,
+    FACTORIALS[100], FACTORIALS[20], FACTORIALS[20], FACTORIALS[20], FACTORIALS[20], FACTORIALS[20]];
+const CODE_TOTAL = CODE_RADICES.reduce((a, b) => a * b, 1n);
+let CODE_BYTES = 0;
+for (let t = CODE_TOTAL; t > 0n; t >>= 8n) CODE_BYTES++;
+
+function permRank(list, min) {
+    const rest = Array.from({ length: list.length }, (_, i) => min + i);
+    let rank = 0n;
+    for (let i = 0; i < list.length; i++) {
+        const idx = rest.indexOf(list[i]);
+        rank += BigInt(idx) * FACTORIALS[list.length - 1 - i];
+        rest.splice(idx, 1);
+    }
+    return rank;
+}
+function permUnrank(rank, min, length) {
+    const rest = Array.from({ length }, (_, i) => min + i);
+    const out = [];
+    for (let i = length - 1; i >= 0; i--) {
+        const idx = Number(rank / FACTORIALS[i]);
+        rank %= FACTORIALS[i];
+        out.push(rest.splice(idx, 1)[0]);
+    }
+    return out;
+}
+function crc16(bytes) {
+    let crc = 0xFFFF;
+    for (const byte of bytes) {
+        crc ^= byte << 8;
+        for (let i = 0; i < 8; i++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+    }
+    return crc;
+}
+function bytesToBase64Url(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 3) {
+        const a = bytes[i], b = bytes[i + 1], c = bytes[i + 2];
+        out += CODE_ALPHABET[a >> 2];
+        out += CODE_ALPHABET[((a & 3) << 4) | ((b ?? 0) >> 4)];
+        if (b !== undefined) out += CODE_ALPHABET[((b & 15) << 2) | ((c ?? 0) >> 6)];
+        if (c !== undefined) out += CODE_ALPHABET[c & 63];
+    }
+    return out;
+}
+function base64UrlToBytes(text, expectedLength) {
+    // 正規の長さでなければ弾く（末尾の余りビット改変もここで検出する）
+    if (text.length !== Math.ceil(expectedLength * 8 / 6)) return null;
+    const bytes = [];
+    let buffer = 0, bits = 0;
+    for (const ch of text) {
+        const v = CODE_ALPHABET.indexOf(ch);
+        if (v < 0) return null;
+        buffer = (buffer << 6) | v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; bytes.push((buffer >> bits) & 0xFF); }
+    }
+    if (bits > 0 && (buffer & ((1 << bits) - 1)) !== 0) return null; // 余りビットは0のはず
+    return bytes.length === expectedLength ? bytes : null;
+}
+const clampIndex = (value, max) => Math.min(max, Math.max(0, Math.round(value)));
+
+function encodeSaveCode(data) {
+    validateSaveData(data);
+    const s = data.settings || {};
+    // 設定はスライダーの刻みに量子化して詰める（間合い0.5秒刻み19通り、速度0.1倍刻み11通り）
+    const values = [
+        BigInt(data.w),
+        BigInt(data.position),
+        s.playJoka === false ? 0n : 1n,
+        BigInt(clampIndex(((s.intervalNext ?? 4.0) - 1.0) / 0.5, 18)),
+        BigInt(clampIndex(((s.playbackSpeed ?? 1.0) - 1.0) / 0.1, 10)),
+        permRank(data.r, 1),
+        ...LIST_DEFS.map(d => permRank(data[d.key], d.min))
+    ];
+    let packed = 0n;
+    for (let i = 0; i < values.length; i++) packed = packed * CODE_RADICES[i] + values[i];
+    const bytes = new Array(CODE_BYTES);
+    for (let i = CODE_BYTES - 1; i >= 0; i--) { bytes[i] = Number(packed & 0xFFn); packed >>= 8n; }
+    const crc = crc16(bytes);
+    const crcText = [12, 6, 0].map(shift => CODE_ALPHABET[(crc << 2 >> shift) & 63]).join("");
+    return `H1.${bytesToBase64Url(bytes)}.${crcText}`;
+}
+
+function decodeSaveCode(input) {
+    const invalid = new Error("保存コードが正しくありません。コピーが途中で切れていないか確認してください。");
+    // URLごと貼られても受け付ける（# 以降を取り出し、空白・改行は除去）
+    let text = String(input).trim();
+    if (text.includes("#")) text = text.slice(text.lastIndexOf("#") + 1);
+    text = text.replace(/\s+/g, "");
+    const parts = text.split(".");
+    if (parts.length !== 3 || parts[0] !== "H1") {
+        if (/^H\d/.test(text)) throw new Error("この保存コードの形式には対応していません。");
+        throw invalid;
+    }
+    const bytes = base64UrlToBytes(parts[1], CODE_BYTES);
+    if (!bytes || parts[2].length !== 3) throw invalid;
+    let crcValue = 0;
+    for (const ch of parts[2]) {
+        const v = CODE_ALPHABET.indexOf(ch);
+        if (v < 0) throw invalid;
+        crcValue = (crcValue << 6) | v;
+    }
+    if ((crcValue & 3) !== 0 || (crcValue >> 2) !== crc16(bytes)) throw invalid;
+    let packed = 0n;
+    for (const byte of bytes) packed = (packed << 8n) | BigInt(byte);
+    if (packed >= CODE_TOTAL) throw invalid;
+    const values = new Array(CODE_RADICES.length);
+    for (let i = CODE_RADICES.length - 1; i >= 0; i--) {
+        values[i] = packed % CODE_RADICES[i];
+        packed /= CODE_RADICES[i];
+    }
+    const data = {
+        w: Number(values[0]),
+        r: permUnrank(values[5], 1, 100),
+        position: Number(values[1]),
+        settings: {
+            playJoka: values[2] === 1n,
+            intervalNext: 1.0 + Number(values[3]) * 0.5,
+            playbackSpeed: (10 + Number(values[4])) / 10
+        }
+    };
+    // 保存形式のキー順 (w,r,b,p,y,g,o,position,settings) に並べ直す
+    const ordered = { w: data.w, r: data.r };
+    LIST_DEFS.forEach((d, i) => { ordered[d.key] = permUnrank(values[6 + i], d.min, d.length); });
+    ordered.position = data.position;
+    ordered.settings = data.settings;
+    validateSaveData(ordered);
+    return ordered;
+}
+
+// ===== コード / URL のコピー =====
+async function copyText(text, message) {
+    try {
+        await navigator.clipboard.writeText(text);
+        alert(message);
+    } catch {
+        // iPad Safari 等でクリップボードAPIが使えない場合のフォールバック
+        el.loadCodeInput.value = text;
+        el.loadCodeInput.select();
+        document.execCommand("copy");
+        alert(message);
+    }
+}
+async function copySaveCode() {
+    const code = encodeSaveCode(createSaveData());
+    el.loadCodeInput.value = code; // 何をコピーしたか画面でも確認できるようにする
+    await copyText(code, "保存コードをコピーしました。");
+}
+async function copySaveUrl() {
+    const code = encodeSaveCode(createSaveData());
+    const url = `${location.href.split("#")[0]}#${code}`;
+    await copyText(url, "引き継ぎURLをコピーしました。");
+}
+
+// ===== コードから読み込み =====
+function loadFromCode() {
+    if (isPlaying) { alert("再生中は読み込みできません。停止してから実行してください。"); return; }
+    const input = el.loadCodeInput.value.trim();
+    if (!input) { alert("保存コードを入力してください。"); return; }
+    try {
+        const data = decodeSaveCode(input);
         const remainingInput = el.loadRemainingInput.value.trim();
         const targetLength = data.w === 0 ? data.r.length : 20;
         let restoredIndex = data.position;
@@ -305,29 +480,30 @@ async function loadFromCloud() {
             }
             restoredIndex = targetLength - requestedRemaining;
         }
-        what_do = data.w;
-        random = [...data.r];
-        for (const d of LIST_DEFS) d.set([...data[d.key]]);
-        currentIndex = restoredIndex;
-        if (data.settings) {
-            el.playJokaCheckbox.checked = typeof data.settings.playJoka === "boolean" ? data.settings.playJoka : true;
-            el.intervalNext.value = boundedNumber(data.settings.intervalNext, 4.0, 1.0, 10.0);
-            el.playbackSpeed.value = boundedNumber(data.settings.playbackSpeed, 1.0, 1.0, 2.0);
-        }
-        updateIntervalDisplay();
-        updateSpeedDisplay();
-        updateModeButtons();
-        updateCounterDisplay();
-        el.savedIdInput.value = id;
+        applySaveData(data, restoredIndex);
+        autoSave();
         updateStatus("読み込みが完了しました。");
         alert("保存データを読み込みました。");
     } catch (error) {
         console.error(error);
         updateStatus("読み込みに失敗しました。");
         alert(error.message || "読み込みに失敗しました。");
-    } finally {
-        button.disabled = false;
     }
+}
+
+// ===== 最初からやり直す =====
+// 自動復元があるため、新規シャッフルし直す導線を用意する。
+// モードと設定は維持し、順番と再生位置だけをリセットする。
+function resetAll() {
+    if (isPlaying) { alert("再生中はリセットできません。停止してから実行してください。"); return; }
+    if (!confirm("新しくシャッフルして最初からやり直しますか？\n今の続きは自動保存からも消えます。")) return;
+    discardPreload();
+    random = makeRandomList(1, 100);
+    F_Reset();
+    currentIndex = 0;
+    updateCounterDisplay();
+    autoSave();
+    updateStatus("新しくシャッフルしました");
 }
 
 // ===== 読み上げメイン処理 =====
@@ -339,6 +515,7 @@ async function main() {
     if (currentIndex >= currentPlaylist.length) currentIndex = 0;
     updateControlButtons();
     updateCounterDisplay();
+    autoSave();
     try {
         if (currentIndex === 0 && el.playJokaCheckbox.checked) {
             updateStatus("序歌を再生中");
@@ -369,10 +546,12 @@ async function main() {
             await sleep(getIntervalMs());
             if (!isPlaying) break;
             currentIndex++;
+            autoSave(); // 歌が進むたびに保存（途中で閉じても続きから再開できる）
         }
         if (isPlaying) {
             currentIndex = currentPlaylist.length;
             updateCounterDisplay();
+            autoSave();
             updateStatus("すべての読み上げが完了しました。");
         }
     } catch (error) {
@@ -397,6 +576,7 @@ function finishMain() {
     audioResolve = null;
     notifyResumed();
     notifyWake();
+    autoSave();
     updateControlButtons();
     updateCounterDisplay();
 }
@@ -415,16 +595,19 @@ function stopMain() {
     notifyWake();
     currentIndex = 0;
     updateCounterDisplay();
+    autoSave();
     updateStatus("停止中");
     updateControlButtons();
 }
 
 // ===== イベントリスナー =====
-el.intervalNext.addEventListener("input", updateIntervalDisplay);
-el.playbackSpeed.addEventListener("input", updateSpeedDisplay);
-el.saveButton.addEventListener("click", saveToCloud);
-el.copyIdButton.addEventListener("click", copySaveId);
-el.loadButton.addEventListener("click", loadFromCloud);
+el.intervalNext.addEventListener("input", () => { updateIntervalDisplay(); autoSave(); });
+el.playbackSpeed.addEventListener("input", () => { updateSpeedDisplay(); autoSave(); });
+el.playJokaCheckbox.addEventListener("change", autoSave);
+el.copyCodeButton.addEventListener("click", copySaveCode);
+el.copyUrlButton.addEventListener("click", copySaveUrl);
+el.resetButton.addEventListener("click", resetAll);
+el.loadButton.addEventListener("click", loadFromCode);
 el.startButton.addEventListener("click", main);
 el.pauseButton.addEventListener("click", pauseMain);
 el.stopButton.addEventListener("click", stopMain);
@@ -452,6 +635,7 @@ modeButtons.forEach(button => {
         currentIndex = 0;
         updateModeButtons();
         updateCounterDisplay();
+        autoSave();
     });
 });
 
